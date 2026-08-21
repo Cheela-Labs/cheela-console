@@ -3,7 +3,7 @@ import EmailVerification from "supertokens-node/recipe/emailverification";
 import Session from "supertokens-node/recipe/session";
 
 /*
-  Session verification and refresh. Nothing else.
+  Session refresh. Nothing else, now.
   ---------------------------------------------------------------------------
   `apps/dashboard` owns the account: sign-in, sign-up, password reset, email
   verification and the emails that carry them. The console shares that account
@@ -11,19 +11,24 @@ import Session from "supertokens-node/recipe/session";
   so initialising EmailPassword and ThirdParty here would stand up a second set
   of auth endpoints for flows that must only ever exist in one place.
 
-  Two recipes, and both are load-bearing:
+  **Verification no longer happens here.** `middleware.ts`, the API proxy and
+  the sidebar all read the session through `@cheela/auth-sdk`, which is a
+  signature check against a published key set and needs neither this init nor
+  the SuperTokens core's address. What is left is the one thing that genuinely
+  needs a backend: `/api/auth/session/refresh` trades a refresh token for a new
+  access token, which is a *write* to the session — and writing is exactly what
+  a borrowing app should be doing as little of as possible.
 
-  - `Session` so the middleware can verify and refresh the cookie. Its config
-    must match the dashboard's exactly — a session is a shared artifact, and two
-    apps disagreeing about its shape is a bug that appears as a random sign-out.
-  - `EmailVerification` for the *claim validator* only. Without it the global
-    validators are empty here, and a session the dashboard rejects for an
-    unverified email would be accepted by the console. That is a real hole, not
-    a cosmetic difference, and it costs one line to close.
+  That endpoint moves to the auth service along with the rest of the auth API;
+  this file is what remains until it does.
 
-  Deliberately no `override.functions.createNewSession`: the dashboard injects
-  `email` into the access-token payload when the session is created, and this
-  app only ever reads it (`lib/session.ts`).
+  `Session`'s config must still match the dashboard's exactly — a session is a
+  shared artifact, and two apps disagreeing about its shape is a bug that
+  appears as a random sign-out.
+
+  `EmailVerification` stays for the *claim validator*. Without it the global
+  validators are empty here, and a refresh the dashboard would refuse for an
+  unverified address would succeed. Cheap to keep, and not cosmetic.
 */
 
 const connectionURI = process.env.SUPERTOKENS_CONNECTION_URI;

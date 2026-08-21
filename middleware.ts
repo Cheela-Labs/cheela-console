@@ -1,11 +1,5 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { withPreParsedRequestResponse } from "supertokens-node/nextjs";
-import Session from "supertokens-node/recipe/session";
-import { ensureSuperTokensInit } from "@/lib/supertokens-backend";
-
-// The error class is not published as its own subpath — Session.Error is how
-// supertokens-node exposes it.
-const SessionError = Session.Error;
+import { auth } from "@/lib/session";
 
 function isPublicRoute(pathname: string): boolean {
 	return (
@@ -59,93 +53,71 @@ function redirectToRefresh(request: NextRequest): NextResponse {
 	return NextResponse.redirect(url);
 }
 
+/**
+ * Verify, then route the *reason* it failed.
+ *
+ * This was `withPreParsedRequestResponse` around `Session.getSession`, and the
+ * three-way branch below is the whole reason that existed — the comment it
+ * replaces recorded that `withSession` swallowed the error before the app
+ * could see it, so the error had to be caught by hand.
+ *
+ * `@cheela/auth-sdk` reports the reason as a value instead of a thrown class,
+ * so the branch is a switch and the console no longer runs a SuperTokens
+ * backend purely to read a token. It also no longer needs the core's address:
+ * verifying is a signature check against a published key set.
+ *
+ * The claims branch changed shape but not behaviour. SuperTokens raised
+ * `INVALID_CLAIMS` for an unverified address, which had to be distinguished
+ * from three other error types; here an unproven email is simply a field on a
+ * session that verified, and `!== true` is deliberate — a session minted before
+ * the recipe existed reports `null`, and unknown is not proven.
+ */
 export async function middleware(request: NextRequest) {
 	if (isPublicRoute(request.nextUrl.pathname)) {
 		return NextResponse.next();
 	}
 
-	ensureSuperTokensInit();
-
 	const isApiRoute = request.nextUrl.pathname.startsWith("/api/");
+	const result = await auth.readSession(request.headers.get("cookie"));
 
-	// Deliberately not `withSession`: it runs getSession inside
-	// withPreParsedRequestResponse, whose own catch hands the error to
-	// SuperTokens' errorHandler and returns that response. The error never
-	// reaches withSession's outer catch, so its `(error, session)` handler is
-	// unreachable for anything getSession *throws* — every such visitor got
-	// SuperTokens' raw JSON instead of our redirect. Calling getSession here
-	// keeps the error ours to branch on.
-	return withPreParsedRequestResponse(
-		request,
-		async (baseRequest, baseResponse) => {
-			try {
-				// `sessionRequired: false` only covers a missing or unparseable
-				// token — those come back as an undefined session below. A
-				// well-formed token that is merely expired still throws.
-				const session = await Session.getSession(baseRequest, baseResponse, {
-					sessionRequired: false,
-				});
+	switch (result.status) {
+		case "ok":
+			break;
 
-				if (!session) {
-					return isApiRoute
-						? unauthorizedJson()
-						: redirectToDashboard(request, "/sign-in");
-				}
+		case "expired":
+			// The access token expired and the refresh token is very likely still
+			// good, so don't drop them at /sign-in.
+			return isApiRoute ? unauthorizedJson() : redirectToRefresh(request);
 
-				return NextResponse.next();
-			} catch (error) {
-				if (
-					SessionError.isErrorFromSuperTokens(error) &&
-					error.type === SessionError.TRY_REFRESH_TOKEN
-				) {
-					// The access token expired but the refresh token is very
-					// likely still good, so don't drop them at /sign-in.
-					return isApiRoute ? unauthorizedJson() : redirectToRefresh(request);
-				}
+		default:
+			return isApiRoute
+				? unauthorizedJson()
+				: redirectToDashboard(request, "/sign-in");
+	}
 
-				if (
-					SessionError.isErrorFromSuperTokens(error) &&
-					error.type === SessionError.UNAUTHORISED
-				) {
-					return isApiRoute
-						? unauthorizedJson()
-						: redirectToDashboard(request, "/sign-in");
-				}
+	/**
+	 * The session is valid; the address behind it is not proven.
+	 *
+	 * A 403 rather than a 401 for API callers, because retrying with a fresh
+	 * token will not help — the address has to be confirmed. EmailVerification
+	 * runs in REQUIRED mode on the app that issues these sessions, so in
+	 * practice this is only reachable by a session older than that decision.
+	 */
+	if (result.user.emailVerified !== true) {
+		return isApiRoute
+			? NextResponse.json(
+					{
+						error: {
+							message: "Verify your email address to continue.",
+							code: "email_not_verified",
+						},
+					},
+					{ status: 403 },
+				)
+			: redirectToDashboard(request, "/sign-in/verify-email");
+	}
 
-				/**
-				 * The session is valid; a claim on it is not.
-				 *
-				 * In practice this is only ever `st-ev` — EmailVerification runs in
-				 * REQUIRED mode, so it attaches a validator that every
-				 * session-protected route enforces. Without this branch the error
-				 * fell through to `throw` and the visitor got SuperTokens' raw
-				 * `{"message":"invalid claim"}` JSON: signed in, session issued,
-				 * and no way to act on it.
-				 *
-				 * A 403 rather than a 401 for API callers, because retrying with a
-				 * fresh token will not help — the address has to be confirmed.
-				 */
-				if (
-					SessionError.isErrorFromSuperTokens(error) &&
-					error.type === SessionError.INVALID_CLAIMS
-				) {
-					return isApiRoute
-						? NextResponse.json(
-								{
-									error: {
-										message: "Verify your email address to continue.",
-										code: "email_not_verified",
-									},
-								},
-								{ status: 403 },
-							)
-						: redirectToDashboard(request, "/sign-in/verify-email");
-				}
-
-				throw error;
-			}
-		},
-	);
+	return NextResponse.next();
 }
 
 export const config = {
